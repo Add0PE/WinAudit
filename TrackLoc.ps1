@@ -10,7 +10,7 @@
 #  Catatan: file ini sengaja ASCII-only agar aman saat di-IEX dari GitHub.
 # ============================================================================
 
-$WA_Version   = '3.0.0'
+$WA_Version   = '3.2.0'
 $WA_ApiBase   = 'https://winaudit.addohika.workers.dev'
 $WA_DataDir   = Join-Path $env:ProgramData 'WinAudit'
 $WA_QueueDir  = Join-Path $WA_DataDir 'queue'
@@ -370,41 +370,243 @@ WA-Mark 'battery'
 # ---------------------------------------------------------------------------
 # Security posture
 # ---------------------------------------------------------------------------
+# Antivirus: produk yang benar-benar aktif + tanggal signature.
+#
+# Aturan main:
+#   1. Tanggal yang salah lebih berbahaya daripada tanggal kosong. Semua tanggal
+#      wajib lolos uji rentang: >= 2015-01-01 dan <= (hari ini + 2 hari) untuk
+#      toleransi selisih zona waktu.
+#   2. Tanggal yang formatnya ambigu (mis. 08-12-2026) hanya boleh dibaca lewat
+#      parser yang tahu format vendor-nya, bukan parser umum.
+#   3. Kalau tidak ada sumber yang valid -> av_sig_date = null, sehingga
+#      dashboard menampilkan "tidak diketahui", bukan angka karangan.
+#
+# Blok ini juga dipakai tools/check-av.ps1 (diagnostik di PC suspect).
+# Jangan mengubah penanda WA-AV-BLOCK-START/END.
+# >>> WA-AV-BLOCK-START >>>
+# ---------------------------------------------------------------------------
 $WA_AVName = $null
 $WA_AVVersion = $null
 $WA_AVEnabled = $null
 $WA_AVUpdated = $null
 $WA_AVSig = $null
-try {
-    $avs = @(Get-CimInstance -Namespace 'root/SecurityCenter2' -ClassName AntiVirusProduct -ErrorAction SilentlyContinue)
-    if ($avs.Count -gt 0) {
-        $av = $avs | Where-Object { (( [int]$_.productState -band 0x1000) -ne 0) } | Select-Object -First 1
-        if (-not $av) { $av = $avs | Select-Object -First 1 }
-        $WA_AVName = [string]$av.displayName
-        $state = [int]$av.productState
-        $WA_AVEnabled = (($state -band 0x1000) -ne 0)
-        $WA_AVUpdated = (($state -band 0x10) -eq 0)
+$WA_AVSigSrc = $null
+$WA_AVSigAgeDays = $null
 
+# Terima DateTime, string ISO, epoch Unix, atau FILETIME (byte[8]).
+# String numerik ambigu (08-12-2026) sengaja TIDAK diterima di sini.
+function WA-DateOnly {
+    param([object]$Value)
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [datetime]) { return $Value.ToString('yyyy-MM-dd') }
+    if ($Value -is [datetimeoffset]) { return $Value.LocalDateTime.ToString('yyyy-MM-dd') }
+    if ($Value -is [byte[]]) {
+        if ($Value.Length -lt 8) { return $null }
+        $ft = [BitConverter]::ToInt64([byte[]]$Value, 0)
+        if ($ft -gt 600000000000000000) {
+            return [datetime]::FromFileTimeUtc($ft).ToLocalTime().ToString('yyyy-MM-dd')
+        }
+        return $null
+    }
+    if ($Value -is [int] -or $Value -is [int64]) {
+        $n = [int64]$Value
+        if ($n -ge 1000000000 -and $n -le 4102444800) {
+            return [DateTimeOffset]::FromUnixTimeSeconds($n).ToLocalTime().ToString('yyyy-MM-dd')
+        }
+        return $null
+    }
+    $s = ([string]$Value).Trim()
+    if (-not $s) { return $null }
+    if ($s -match '^\d{9,11}$') {
+        return [DateTimeOffset]::FromUnixTimeSeconds([int64]$s).ToLocalTime().ToString('yyyy-MM-dd')
+    }
+    $ci = [Globalization.CultureInfo]::InvariantCulture
+    $dt = [datetime]::MinValue
+    foreach ($f in @('yyyy-MM-dd', 'yyyy-MM-ddTHH:mm:ss', 'yyyy-MM-dd HH:mm:ss', 'yyyy/MM/dd')) {
+        if ([datetime]::TryParseExact($s, $f, $ci, [Globalization.DateTimeStyles]::None, [ref]$dt)) {
+            return $dt.ToString('yyyy-MM-dd')
+        }
+    }
+    if ($s -match '^\d{4}-\d{2}-\d{2}T') {
+        $parsed = [datetime]::MinValue
+        if ([datetime]::TryParse($s, $ci, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$parsed)) {
+            return $parsed.ToString('yyyy-MM-dd')
+        }
+    }
+    return $null
+}
+
+# Format milik vendor tertentu. Kaspersky memakai dd-MM-yyyy HH-mm-ss.
+function WA-DateDMY {
+    param([object]$Value)
+    if ($null -eq $Value) { return $null }
+    $s = ([string]$Value).Trim()
+    if (-not $s) { return $null }
+    $ci = [Globalization.CultureInfo]::InvariantCulture
+    $dt = [datetime]::MinValue
+    foreach ($f in @('dd-MM-yyyy HH-mm-ss', 'dd-MM-yyyy', 'dd.MM.yyyy HH-mm-ss', 'dd.MM.yyyy')) {
+        if ([datetime]::TryParseExact($s, $f, $ci, [Globalization.DateTimeStyles]::None, [ref]$dt)) {
+            return $dt.ToString('yyyy-MM-dd')
+        }
+    }
+    return $null
+}
+
+# Uji rentang: tanggal signature yang sah hanya antara 2015 dan hari ini + 2 hari.
+function WA-SigDateOk {
+    param([string]$DateStr)
+    if (-not $DateStr) { return $false }
+    try {
+        $d = [datetime]::ParseExact($DateStr, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+        if ($d -lt [datetime]'2015-01-01') { return $false }
+        if ($d -gt (Get-Date).Date.AddDays(2)) { return $false }
+        return $true
+    } catch { return $false }
+}
+
+try {
+    # ---- 1) produk AV yang terdaftar -----------------------------
+    $avs = @(Get-CimInstance -Namespace 'root/SecurityCenter2' -ClassName AntiVirusProduct -ErrorAction SilentlyContinue)
+    $byName = @{}
+    foreach ($p in $avs) {
+        $nm = [string]$p.displayName
+        if (-not $nm) { continue }
+        if (-not $byName.ContainsKey($nm)) {
+            $byName[$nm] = $p
+        } elseif ($p.timestamp -and $byName[$nm].timestamp -and $p.timestamp -gt $byName[$nm].timestamp) {
+            # Satu produk bisa terdaftar dua kali (mis. KES 13 dan KES 14).
+            # Yang dipakai adalah entri terbaru.
+            $byName[$nm] = $p
+        }
+    }
+    $uniq = @($byName.Values)
+
+    # Bit 0x1000 = aktif. Kalau tidak ada yang aktif, tetap tampilkan produk
+    # yang terdaftar (status signature akan dianggap "tidak diketahui").
+    $active = @($uniq | Where-Object { (([int]$_.productState -band 0x1000) -ne 0) })
+    $pool = if ($active.Count -gt 0) { $active } else { $uniq }
+    $av = @($pool | Where-Object { [string]$_.displayName -notmatch 'Windows Defender' }) | Select-Object -First 1
+    if (-not $av) { $av = @($pool | Where-Object { [string]$_.displayName -match 'Defender' }) | Select-Object -First 1 }
+    if (-not $av) { $av = $pool | Select-Object -First 1 }
+
+    $token = ''
+    if ($av) {
+        $WA_AVName = [string]$av.displayName
+        $WA_AVEnabled = (([int]$av.productState -band 0x1000) -ne 0)
+        $token = ($WA_AVName -split ' ')[0]
+    } elseif ($uniq.Count -gt 0) {
+        $WA_AVName = [string]$uniq[0].displayName
+        $token = ($WA_AVName -split ' ')[0]
+    }
+
+    # ---- 2) versi produk ------------------------------------------
+    if ($token) {
         $regPaths = @(
             'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
             'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
         )
-        $token = ($WA_AVName -split ' ')[0]
         $entry = Get-ItemProperty $regPaths -ErrorAction SilentlyContinue |
                  Where-Object { $_.DisplayName -like "*$token*" -and $_.DisplayVersion } |
                  Select-Object -First 1
         if ($entry) { $WA_AVVersion = [string]$entry.DisplayVersion }
+    }
 
-        if ($WA_AVName -match 'Defender') {
+    # ---- 3) tanggal signature (hanya dari sumber yang jelas) ------
+    $cand = New-Object System.Collections.ArrayList
+
+    # Defender: WMI lebih dulu, lalu registry (FILETIME).
+    if (-not $WA_AVName -or $WA_AVName -match 'Defender') {
+        try {
+            $mp = Get-MpComputerStatus -ErrorAction Stop
+            $d = WA-DateOnly $mp.AntivirusSignatureLastUpdated
+            if (WA-SigDateOk $d) { [void]$cand.Add(@{ date = $d; src = 'defender-wmi' }) }
+        } catch {}
+        foreach ($vn in @('SignaturesLastUpdated', 'AVSignatureApplied')) {
+            if ($cand.Count -gt 0) { break }
             try {
-                $mp = Get-MpComputerStatus -ErrorAction Stop
-                if ($mp.AntivirusSignatureLastUpdated) {
-                    $WA_AVSig = $mp.AntivirusSignatureLastUpdated.ToString('yyyy-MM-dd')
-                }
+                $props = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows Defender\Signature Updates' -Name $vn -ErrorAction Stop
+                $d = WA-DateOnly $props.$vn
+                if (WA-SigDateOk $d) { [void]$cand.Add(@{ date = $d; src = 'defender-registry' }) }
             } catch {}
         }
     }
+
+    # Kaspersky Endpoint Security: tanggal basis signature (dd-MM-yyyy),
+    # lalu waktu update terakhir (epoch Unix).
+    if ($cand.Count -eq 0 -and $WA_AVName -match 'Kaspersky') {
+        foreach ($klRoot in @('HKLM:\SOFTWARE\WOW6432Node\KasperskyLab', 'HKLM:\SOFTWARE\KasperskyLab')) {
+            if (-not (Test-Path $klRoot)) { continue }
+            try {
+                $states = @(Get-ItemProperty -Path ($klRoot + '\Components\*\*\*\Statistics\AVState') -ErrorAction SilentlyContinue)
+                foreach ($st in $states) {
+                    if (-not $st) { continue }
+                    $d = WA-DateDMY $st.Protection_BasesDate
+                    if (WA-SigDateOk $d) {
+                        [void]$cand.Add(@{ date = $d; src = 'kaspersky-bases' })
+                        if (-not $WA_AVVersion -and $st.Protection_NagentVersion) {
+                            $WA_AVVersion = [string]$st.Protection_NagentVersion
+                        }
+                        break
+                    }
+                }
+            } catch {}
+            if ($cand.Count -gt 0) { break }
+            try {
+                $datas = @(Get-ItemProperty -Path ($klRoot + '\protected\*\Data') -ErrorAction SilentlyContinue)
+                foreach ($row in $datas) {
+                    if (-not $row) { continue }
+                    $d = WA-DateOnly $row.LastSuccessfulUpdate
+                    if (WA-SigDateOk $d) { [void]$cand.Add(@{ date = $d; src = 'kaspersky-update' }); break }
+                }
+            } catch {}
+            if ($cand.Count -gt 0) { break }
+        }
+    }
+
+    # Vendor lain: hanya tanggal dengan format yang tidak ambigu, dan hanya
+    # nilai yang namanya memang menyangkut signature/basis/update.
+    if ($cand.Count -eq 0 -and $WA_AVName) {
+        $roots = @()
+        if ($token) { $roots += $token }
+        if ($WA_AVName -match 'Kaspersky') { $roots += 'KasperskyLab' }
+        foreach ($extra in @('ESET','Panda','WatchGuard','TrendMicro','Symantec','Sophos','AVG','Avast','Webroot','Bitdefender','McAfee','F-Secure','BullGuard','Avira')) {
+            if ($WA_AVName -match [regex]::Escape($extra)) { $roots += $extra }
+        }
+        $rxSig = '(?i)signature|signatur|definitions?|virus|bases?|database|last.?update'
+        foreach ($n in @($roots | Select-Object -Unique)) {
+            foreach ($root in @("HKLM:\SOFTWARE\$n", "HKLM:\SOFTWARE\WOW6432Node\$n")) {
+                if (-not (Test-Path -LiteralPath $root)) { continue }
+                $keys = @(Get-ChildItem -LiteralPath $root -Recurse -ErrorAction SilentlyContinue | Select-Object -First 300)
+                foreach ($k in $keys) {
+                    $props = Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue
+                    if (-not $props) { continue }
+                    foreach ($pr in @($props.PSObject.Properties)) {
+                        if ($pr.Name -notmatch $rxSig) { continue }
+                        $d = WA-DateOnly $pr.Value
+                        if (-not (WA-SigDateOk $d)) { continue }
+                        [void]$cand.Add(@{ date = $d; src = 'vendor-registry' })
+                    }
+                }
+                if ($cand.Count -gt 0) { break }
+            }
+            if ($cand.Count -gt 0) { break }
+        }
+    }
+
+    # ---- 4) pilih kandidat terbaru yang valid --------------------
+    if ($cand.Count -gt 0) {
+        $best = $cand | Sort-Object -Property @{
+            Expression = { [datetime]::ParseExact($_.date, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) }
+            Descending = $true
+        } | Select-Object -First 1
+        $WA_AVSig = [string]$best.date
+        $WA_AVSigSrc = [string]$best.src
+        $age = ([datetime]::Today - [datetime]::ParseExact($WA_AVSig, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)).TotalDays
+        $WA_AVSigAgeDays = [int]$age
+        $WA_AVUpdated = ($age -le 3)
+    }
 } catch { WA-AddError 'av' $_.Exception.Message }
+# <<< WA-AV-BLOCK-END <<<
 
 $WA_WUDate = $null
 try {
@@ -678,6 +880,8 @@ $WA_Payload = [ordered]@{
         av_enabled   = $WA_AVEnabled
         av_updated   = $WA_AVUpdated
         av_sig_date  = $WA_AVSig
+        av_sig_src   = $WA_AVSigSrc
+        av_sig_age_days = $WA_AVSigAgeDays
         wu_date      = $WA_WUDate
         defrag_date  = $WA_Defrag
         firewall     = $WA_Firewall
