@@ -1,18 +1,22 @@
 # ============================================================================
-#  WinAudit Agent 3.0
-#  Dijalankan oleh Loader.ps1 (SYSTEM, setiap 15 menit) melalui Invoke-Expression.
+#  WinAudit Agent 3.3
+#  Dijalankan oleh Loader.ps1 (SYSTEM, setiap 15 menit) sebagai proses
+#  terpisah: powershell.exe -File. Tidak memakai Invoke-Expression.
 #  Kompatibel: Windows PowerShell 5.1, tanpa module tambahan.
 #
 #  Yang dikirim: JSON terstruktur ke Worker (bukan lagi teks ke Telegram).
 #  Telegram sekarang dikirim oleh Worker (laporan + alert), sehingga token bot
 #  tidak lagi disimpan di device.
 #
-#  Catatan: file ini sengaja ASCII-only agar aman saat di-IEX dari GitHub.
+#  Catatan: file ini sengaja ASCII-only agar aman dijalankan dari C:\Scripts.
 # ============================================================================
 
-$WA_Version   = '3.2.0'
+$WA_Version   = '3.3.0'
 $WA_ApiBase   = 'https://winaudit.addohika.workers.dev'
-$WA_DataDir   = Join-Path $env:ProgramData 'WinAudit'
+# Data (log, config, queue) di dalam C:\Scripts karena folder itu sudah masuk
+# pengecualian antivirus. Kalau tidak bisa ditulis, dipakai %TEMP% sebagai
+# jalur darurat (tidak pernah C:\ProgramData).
+$WA_DataDir   = 'C:\Scripts\WinAudit'
 $WA_QueueDir  = Join-Path $WA_DataDir 'queue'
 $WA_LogPath   = Join-Path $WA_DataDir 'agent.log'
 $WA_CfgPath   = Join-Path $WA_DataDir 'config.json'
@@ -26,8 +30,33 @@ try {
     if ($ovr) { $WA_ApiBase = $ovr.TrimEnd('/') }
 } catch {}
 
-foreach ($d in @($WA_DataDir, $WA_QueueDir)) {
-    if (-not (Test-Path $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+function WA-InitDataDir {
+    param([string]$Dir)
+    try {
+        $queue = Join-Path $Dir 'queue'
+        foreach ($d in @($Dir, $queue)) {
+            if (-not (Test-Path -LiteralPath $d)) {
+                New-Item -ItemType Directory -Path $d -Force -ErrorAction Stop | Out-Null
+            }
+        }
+        $probe = Join-Path $Dir '.write-probe'
+        Set-Content -LiteralPath $probe -Value 'ok' -Encoding ASCII -ErrorAction Stop
+        Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue
+        return $true
+    } catch { return $false }
+}
+
+if (-not (WA-InitDataDir $WA_DataDir)) {
+    # Jangan pakai C:\ProgramData\WinAudit: folder itu TIDAK masuk pengecualian
+    # antivirus, dan keberadaannya justru memicu pemeriksaan ulang. Kalau
+    # C:\Scripts ternyata tidak bisa ditulis, pakai %TEMP% hanya sebagai jalur
+    # darurat supaya laporan masih bisa diantrekan.
+    $WA_DataDir  = Join-Path $env:TEMP 'WinAudit'
+    $WA_QueueDir = Join-Path $WA_DataDir 'queue'
+    $WA_LogPath  = Join-Path $WA_DataDir 'agent.log'
+    $WA_CfgPath  = Join-Path $WA_DataDir 'config.json'
+    $null = WA-InitDataDir $WA_DataDir
+    $script:WA_DataFallback = $true
 }
 
 $global:WA_Timings = [ordered]@{}
@@ -48,6 +77,10 @@ function WA-Log {
         $line = '{0} [{1}] {2}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'), $WA_Version, $Message
         Add-Content -Path $WA_LogPath -Value $line -Encoding UTF8 -ErrorAction SilentlyContinue
     } catch {}
+}
+
+if ($script:WA_DataFallback) {
+    WA-Log 'WARN C:\Scripts tidak bisa ditulis; memakai %TEMP%\WinAudit'
 }
 
 function WA-AddError {
