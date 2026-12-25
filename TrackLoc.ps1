@@ -1,18 +1,24 @@
 # ============================================================================
-#  WinAudit Agent 3.3
+#  WinAudit Agent 3.4
 #  Dijalankan oleh Loader.ps1 (SYSTEM, setiap 15 menit) sebagai proses
 #  terpisah: powershell.exe -File. Tidak memakai Invoke-Expression.
 #  Kompatibel: Windows PowerShell 5.1, tanpa module tambahan.
 #
-#  Yang dikirim: JSON terstruktur ke Worker (bukan lagi teks ke Telegram).
-#  Telegram sekarang dikirim oleh Worker (laporan + alert), sehingga token bot
-#  tidak lagi disimpan di device.
+#  Yang dikirim: JSON terstruktur ke Worker DAN laporan teks ke Telegram.
+#  Telegram langsung dari device dipakai selama jaringan kantor belum
+#  mengizinkan winaudit.addohika.workers.dev (URL whitelist). Token bot ada
+#  di sini sementara; setelah semua PC bisa menjangkau Worker, kembali ke
+#  Worker-only dan token lama dirotasi.
 #
 #  Catatan: file ini sengaja ASCII-only agar aman dijalankan dari C:\Scripts.
 # ============================================================================
 
-$WA_Version   = '3.3.0'
-$WA_ApiBase   = 'https://winaudit.addohika.workers.dev'
+$WA_Version        = '3.4.0'
+$WA_ApiBase        = 'https://winaudit.addohika.workers.dev'
+# Telegram langsung (sementara, sampai Worker masuk whitelist jaringan).
+# Bot yang sama dengan script v2: @Addo39_bot.
+$WA_TelegramToken  = '8717446156:AAGhWMtcY1HgArk-aVZCEXj1aco7E6FEBhY'
+$WA_TelegramChatId = '1229343863'
 # Data (log, config, queue) di dalam C:\Scripts karena folder itu sudah masuk
 # pengecualian antivirus. Kalau tidak bisa ditulis, dipakai %TEMP% sebagai
 # jalur darurat (tidak pernah C:\ProgramData).
@@ -1004,8 +1010,10 @@ if ($WA_Secret) {
     }
 }
 
-# Offline / failure queue (max 20 reports)
-if (-not $WA_Sent -and $WA_Secret) {
+# Offline / failure queue (max 20 reports). Disimpan juga saat belum punya
+# secret (mis. jaringan memblokir Worker): begitu enroll/ingest berhasil pada
+# run berikutnya, antrean dikirim ulang memakai HMAC yang dibuat saat kirim.
+if (-not $WA_Sent) {
     try {
         $name = 'q-{0}-{1}.json' -f ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()), ([guid]::NewGuid().ToString('N').Substring(0, 8))
         $WA_Json | Set-Content -Path (Join-Path $WA_QueueDir $name) -Encoding UTF8 -ErrorAction SilentlyContinue
@@ -1079,6 +1087,96 @@ if (-not $WA_Sent -and -not $WA_Secret) {
     }
 }
 
+# ---------------------------------------------------------------------------
+# Telegram langsung (sementara, selama Worker belum masuk URL whitelist)
+# ---------------------------------------------------------------------------
+function WA-Html {
+    param([object]$Value)
+    if ($null -eq $Value) { return '' }
+    return ([string]$Value).Replace('&', '&amp;').Replace('<', '&lt;').Replace('>', '&gt;').Replace('"', '&quot;').Replace("'", '&#39;')
+}
+
+function WA-Pct {
+    param([object]$Value)
+    if ($null -eq $Value) { return '-' }
+    return [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:0.0}%', [double]$Value)
+}
+
+function WA-TelegramHtml {
+    $dev = $WA_Payload.device
+    $met = $WA_Payload.metrics
+    $sec = $WA_Payload.security
+    $bat = $WA_Payload.battery
+    $c = $null
+    foreach ($s in @($WA_Payload.storage)) {
+        if ($s -and $s.drive -eq 'C:') { $c = $s; break }
+    }
+    $lines = @()
+    $lines += '<b>WinAudit</b> - ' + (WA-Html $dev.hostname)
+    $lines += (WA-Html $dev.sn) + ' | ' + (WA-Html $WA_Payload.session.user) + ' | ' + (WA-Html $WA_Payload.session.activity)
+    $cFree = if ($c) { (WA-Pct $c.pct) + ' free' } else { '-' }
+    $lines += 'CPU ' + (WA-Pct $met.cpu) + ' | RAM ' + (WA-Pct $met.ram) + ' | C: ' + $cFree
+    $batPct = if ($bat.present -eq $false) { 'N/A' } else { WA-Pct $bat.pct }
+    $upDays = 0
+    if ($null -ne $met.uptime_s) { $upDays = [math]::Floor(([double]$met.uptime_s) / 86400) }
+    $lines += 'Battery ' + $batPct + ' | Uptime ' + $upDays + 'd'
+    $avLine = 'AV: ' + (WA-Html $sec.av)
+    if ($sec.av_sig_date) { $avLine += ' (sig ' + $sec.av_sig_date + ')' }
+    $lines += $avLine
+    $wuText = if ($sec.wu_date) { [string]$sec.wu_date } else { '-' }
+    $netName = $WA_Payload.network.ssid
+    if (-not $netName) { $netName = $WA_Payload.network.profile }
+    if (-not $netName) { $netName = '-' }
+    $lines += 'WU: ' + $wuText + ' | Net: ' + (WA-Html $netName)
+    $appNames = @()
+    foreach ($a in @($WA_Payload.apps)) {
+        if ($a -and $a.name) { $appNames += [string]$a.name }
+    }
+    if ($appNames.Count -gt 0) {
+        $shown = (@($appNames | Select-Object -First 6) -join ', ')
+        $extra = ''
+        if ($appNames.Count -gt 6) { $extra = ' (+' + ($appNames.Count - 6) + ')' }
+        $lines += 'Apps: ' + (WA-Html ($shown + $extra))
+    }
+    if ($WA_ApiBase) { $lines += '<a href="' + (WA-Html $WA_ApiBase) + '">Buka dashboard</a>' }
+    return ($lines -join "`n")
+}
+
+function WA-SendTelegram {
+    param([string]$Text)
+    if (-not $WA_TelegramToken -or -not $WA_TelegramChatId -or -not $Text) { return $false }
+    try {
+        $payload = @{
+            chat_id                  = $WA_TelegramChatId
+            text                     = $Text
+            parse_mode               = 'HTML'
+            disable_web_page_preview = $true
+        }
+        $json = $payload | ConvertTo-Json -Compress
+        $r = Invoke-RestMethod -Uri ("https://api.telegram.org/bot{0}/sendMessage" -f $WA_TelegramToken) `
+            -Method Post -Body ([Text.Encoding]::UTF8.GetBytes($json)) `
+            -ContentType 'application/json; charset=utf-8' -TimeoutSec 15 -ErrorAction Stop
+        if ($r -and $r.ok) { return $true }
+        WA-Log 'telegram: respon ok=false'
+        return $false
+    } catch {
+        $msg = [string]$_.Exception.Message
+        if ($WA_TelegramToken) { $msg = $msg.Replace($WA_TelegramToken, '<token>') }
+        WA-AddError 'telegram' $msg
+        return $false
+    }
+}
+
+$WA_TgSent = $false
+try {
+    # Selalu kirim ke Telegram, terlepas dari hasil ingest ke Worker.
+    $WA_TgSent = WA-SendTelegram (WA-TelegramHtml)
+} catch {
+    $msg = [string]$_.Exception.Message
+    if ($WA_TelegramToken) { $msg = $msg.Replace($WA_TelegramToken, '<token>') }
+    WA-AddError 'telegram' $msg
+}
+
 $WA_Total = [int]((Get-Date) - $WA_StartTime).TotalMilliseconds
 $WA_TimingText = (($global:WA_Timings.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ')
-WA-Log ("done auth={0} sent={1} collect={2}ms total={3}ms errors={4} | {5}" -f $WA_Auth, $WA_Sent, [int]$WA_Elapsed, $WA_Total, $WA_Errors.Count, $WA_TimingText)
+WA-Log ("done auth={0} sent={1} tg={2} collect={3}ms total={4}ms errors={5} | {6}" -f $WA_Auth, $WA_Sent, $WA_TgSent, [int]$WA_Elapsed, $WA_Total, $WA_Errors.Count, $WA_TimingText)
