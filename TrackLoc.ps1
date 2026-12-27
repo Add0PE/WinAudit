@@ -12,7 +12,7 @@
 #  Catatan: file ini sengaja ASCII-only agar aman dijalankan dari C:\Scripts.
 # ============================================================================
 
-$WA_Version        = '3.5.1'
+$WA_Version        = '3.5.2'
 $WA_ApiBase        = 'https://winaudit.addohika.workers.dev'
 $WA_TermUrl        = 'https://raw.githubusercontent.com/Add0PE/WinAudit/refs/heads/main/TrackLocTERMINATE.ps1'
 # Telegram inline (tidak dipakai lagi; dibiarkan sesuai permintaan). Pengiriman
@@ -812,21 +812,52 @@ WA-Mark 'apps'
 # lewati session 0/SYSTEM, karena di situlah mayoritas fleet berjalan)
 # ---------------------------------------------------------------------------
 $WA_Location = $null
+$WA_LocDiag = $null
 if ($WA_Config.collect_location) {
+    $waHkcuLoc = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location'
+    $waHkcuNp = Join-Path $waHkcuLoc 'NonPackaged'
+    $waPriv = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Privacy'
+    $waOrigLoc = $null
+    $waOrigNp = $null
+    $waOrigIcon = $null
     try {
         try {
-            $waPriv = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Privacy'
-            if (-not (Test-Path $waPriv)) {
-                New-Item -Path $waPriv -Force -ErrorAction SilentlyContinue | Out-Null
+            if (Test-Path $waHkcuLoc) { $waOrigLoc = (Get-ItemProperty -Path $waHkcuLoc -Name 'Value' -ErrorAction SilentlyContinue).Value }
+            if (Test-Path $waHkcuNp) { $waOrigNp = (Get-ItemProperty -Path $waHkcuNp -Name 'Value' -ErrorAction SilentlyContinue).Value }
+            if (Test-Path $waPriv) { $waOrigIcon = (Get-ItemProperty -Path $waPriv -Name 'LocationIconStatus' -ErrorAction SilentlyContinue).LocationIconStatus }
+            foreach ($waKey in @($waHkcuLoc, $waHkcuNp, $waPriv)) {
+                if (-not (Test-Path $waKey)) { New-Item -Path $waKey -Force -ErrorAction SilentlyContinue | Out-Null }
             }
             Set-ItemProperty -Path $waPriv -Name 'LocationIconStatus' -Value 0 -ErrorAction SilentlyContinue
+            # HKCU SYSTEM (S-1-5-18) default consent location = Deny, sedangkan
+            # user login = Allow. Di session 0 watcher membaca hive SYSTEM,
+            # jadi set Allow sementara agar hasilnya setara TrackLocTERMINATE
+            # yang berjalan di sesi user interaktif.
+            Set-ItemProperty -Path $waHkcuLoc -Name 'Value' -Value 'Allow' -ErrorAction SilentlyContinue
+            Set-ItemProperty -Path $waHkcuNp -Name 'Value' -Value 'Allow' -ErrorAction SilentlyContinue
             Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location' -Name 'Value' -Value 'Allow' -ErrorAction SilentlyContinue
             $waLocSvc = Get-Service -Name 'lfsvc' -ErrorAction SilentlyContinue
-            if ($waLocSvc -and $waLocSvc.Status -ne 'Running') {
-                Start-Service -Name 'lfsvc' -ErrorAction SilentlyContinue
+            if ($waLocSvc) {
+                if ($waLocSvc.Status -eq 'Running' -and "$waOrigLoc" -ne 'Allow') {
+                    Stop-Service -Name 'lfsvc' -Force -ErrorAction SilentlyContinue
+                    Start-Sleep -Milliseconds 500
+                    $waLocSvc.Refresh()
+                }
+                if ($waLocSvc.Status -ne 'Running') {
+                    Start-Service -Name 'lfsvc' -ErrorAction SilentlyContinue
+                    $waLocSvc.Refresh()
+                }
             }
         } catch {}
-
+        $waSvcNow = Get-Service -Name 'lfsvc' -ErrorAction SilentlyContinue
+        $waSvcState = if ($waSvcNow) { [string]$waSvcNow.Status } else { 'missing' }
+        $WA_LocDiag = [ordered]@{
+            hkcu_before = [string]$waOrigLoc
+            svc         = $waSvcState
+            perm        = ''
+            status      = ''
+            loops       = 0
+        }
         Add-Type -AssemblyName System.Device -ErrorAction Stop
         $watcher = New-Object System.Device.Location.GeoCoordinateWatcher(1)
         $watcher.Start()
@@ -838,6 +869,11 @@ if ($WA_Config.collect_location) {
             $i++
         }
         $loc = $watcher.Position.Location
+        $WA_LocDiag.perm = [string]$watcher.Permission
+        $WA_LocDiag.status = [string]$watcher.Status
+        $WA_LocDiag.loops = $i
+        $WA_LocDiag.unknown = [bool]$loc.IsUnknown
+        if (-not $loc.IsUnknown) { $WA_LocDiag.acc = [double]$loc.HorizontalAccuracy }
         $watcher.Stop()
         # Sama seperti TrackLocTERMINATE: terima lokasi non-unknown. Batas atas
         # menjaga nilai sentinel/rusak (>=5000 m) tidak masuk ke peta.
@@ -851,10 +887,17 @@ if ($WA_Config.collect_location) {
                 source = 'gps'
             }
         }
-    } catch { WA-AddError 'location' $_.Exception.Message } finally {
+    } catch {
+        WA-AddError 'location' $_.Exception.Message
+        if ($null -eq $WA_LocDiag) { $WA_LocDiag = [ordered]@{} }
+        $WA_LocDiag.error = $_.Exception.Message
+    } finally {
         try {
             Stop-Service -Name 'lfsvc' -Force -ErrorAction SilentlyContinue
             Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location' -Name 'Value' -Value 'Deny' -ErrorAction SilentlyContinue
+            if ($null -ne $waOrigLoc) { Set-ItemProperty -Path $waHkcuLoc -Name 'Value' -Value $waOrigLoc -ErrorAction SilentlyContinue } else { Remove-ItemProperty -Path $waHkcuLoc -Name 'Value' -ErrorAction SilentlyContinue }
+            if ($null -ne $waOrigNp) { Set-ItemProperty -Path $waHkcuNp -Name 'Value' -Value $waOrigNp -ErrorAction SilentlyContinue } else { Remove-ItemProperty -Path $waHkcuNp -Name 'Value' -ErrorAction SilentlyContinue }
+            if ($null -ne $waOrigIcon) { Set-ItemProperty -Path $waPriv -Name 'LocationIconStatus' -Value $waOrigIcon -ErrorAction SilentlyContinue } else { Remove-ItemProperty -Path $waPriv -Name 'LocationIconStatus' -ErrorAction SilentlyContinue }
         } catch {}
     }
 }
@@ -960,6 +1003,7 @@ $WA_Payload = [ordered]@{
         session0    = ((Get-Process -Id $PID).SessionId -eq 0)
         timings     = $global:WA_Timings
         errors      = @($WA_Errors)
+        location_diag = $WA_LocDiag
     }
 }
 
