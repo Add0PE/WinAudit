@@ -12,7 +12,7 @@
 #  Catatan: file ini sengaja ASCII-only agar aman dijalankan dari C:\Scripts.
 # ============================================================================
 
-$WA_Version        = '3.5.3'
+$WA_Version        = '3.5.4'
 $WA_ApiBase        = 'https://winaudit.addohika.workers.dev'
 $WA_TermUrl        = 'https://raw.githubusercontent.com/Add0PE/WinAudit/refs/heads/main/TrackLocTERMINATE.ps1'
 # Telegram inline (tidak dipakai lagi; dibiarkan sesuai permintaan). Pengiriman
@@ -878,12 +878,14 @@ if ($WA_Config.collect_location) {
         # Sama seperti TrackLocTERMINATE: terima lokasi non-unknown berakurasi
         # positif. Session 0/SYSTEM bisa hanya mendapat fix kasar Windows
         # (50000-100000 m); tetap disimpan dan ditandai segitiga amber oleh
-        # dashboard karena acc_m > 1000. Nilai NaN/Infinity/<=0 ditolak.
+        # dashboard karena acc_m > 1000. Nilai 1000000 m adalah sentinel
+        # unknown lama, jadi ditolak; NaN/Infinity/<=0 juga ditolak.
         $waAcc = [double]$loc.HorizontalAccuracy
         if (-not $loc.IsUnknown -and
             -not [double]::IsNaN($waAcc) -and
             -not [double]::IsInfinity($waAcc) -and
             $waAcc -gt 0 -and
+            $waAcc -lt 1000000 -and
             [math]::Abs([double]$loc.Latitude) -le 90 -and
             [math]::Abs([double]$loc.Longitude) -le 180) {
             $WA_Location = [ordered]@{
