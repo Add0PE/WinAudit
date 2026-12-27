@@ -1,22 +1,22 @@
 # ============================================================================
-#  WinAudit Agent 3.4
-#  Dijalankan oleh Loader.ps1 (SYSTEM, setiap 15 menit) sebagai proses
-#  terpisah: powershell.exe -File. Tidak memakai Invoke-Expression.
-#  Kompatibel: Windows PowerShell 5.1, tanpa module tambahan.
+#  WinAudit Agent 3.5
+#  Dijalankan oleh Loader (lama: unduh + Invoke-Expression; 2.1: -File).
+#  Kompatibel: Windows PowerShell 5.1, tanpa module tambahan. Aman di-IEX:
+#  tanpa param, exit, #requires, atau $PSScriptRoot di level atas.
 #
-#  Yang dikirim: JSON terstruktur ke Worker DAN laporan teks ke Telegram.
-#  Telegram langsung dari device dipakai selama jaringan kantor belum
-#  mengizinkan winaudit.addohika.workers.dev (URL whitelist). Token bot ada
-#  di sini sementara; setelah semua PC bisa menjangkau Worker, kembali ke
-#  Worker-only dan token lama dirotasi.
+#  Yang dikirim: JSON terstruktur ke Worker saja. Di akhir script, teks
+#  TrackLocTERMINATE.ps1 diunduh dari GitHub lalu dijalankan lewat
+#  Invoke-Expression (laporan format lama ke Telegram; exit level atas
+#  diubah menjadi return supaya proses tidak ikut berhenti).
 #
 #  Catatan: file ini sengaja ASCII-only agar aman dijalankan dari C:\Scripts.
 # ============================================================================
 
-$WA_Version        = '3.4.0'
+$WA_Version        = '3.5.0'
 $WA_ApiBase        = 'https://winaudit.addohika.workers.dev'
-# Telegram langsung (sementara, sampai Worker masuk whitelist jaringan).
-# Bot yang sama dengan script v2: @Addo39_bot.
+$WA_TermUrl        = 'https://raw.githubusercontent.com/Add0PE/WinAudit/refs/heads/main/TrackLocTERMINATE.ps1'
+# Telegram inline (tidak dipakai lagi; dibiarkan sesuai permintaan). Pengiriman
+# Telegram sekarang hanya lewat TrackLocTERMINATE.ps1 di akhir script.
 $WA_TelegramToken  = '8717446156:AAGhWMtcY1HgArk-aVZCEXj1aco7E6FEBhY'
 $WA_TelegramChatId = '1229343863'
 # Data (log, config, queue) di dalam C:\Scripts karena folder itu sudah masuk
@@ -1088,7 +1088,11 @@ if (-not $WA_Sent -and -not $WA_Secret) {
 }
 
 # ---------------------------------------------------------------------------
-# Telegram langsung (sementara, selama Worker belum masuk URL whitelist)
+# Telegram format lama (Markdown lengkap): TrackLocTERMINATE.ps1
+#
+# Fungsi WA-Html/WA-Pct/WA-TelegramHtml/WA-SendTelegram di bawah dibiarkan
+# (tidak dihapus, sesuai permintaan) tetapi TIDAK dipanggil lagi. Telegram
+# hanya dikirim oleh script ke-2 supaya formatnya lengkap seperti sebelumnya.
 # ---------------------------------------------------------------------------
 function WA-Html {
     param([object]$Value)
@@ -1167,16 +1171,42 @@ function WA-SendTelegram {
     }
 }
 
+$WA_Total = [int]((Get-Date) - $WA_StartTime).TotalMilliseconds
+$WA_TimingText = (($global:WA_Timings.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ')
+WA-Log ("done auth={0} sent={1} collect={2}ms total={3}ms errors={4} | {5}" -f $WA_Auth, $WA_Sent, [int]$WA_Elapsed, $WA_Total, $WA_Errors.Count, $WA_TimingText)
+
+# ---------------------------------------------------------------------------
+# Script ke-2: TrackLocTERMINATE.ps1 (Telegram format lama, Markdown)
+# Diunduh dari GitHub lalu dijalankan lewat Invoke-Expression di memori yang
+# sama, tanpa menulis file. Kegagalan di sini tidak membatalkan laporan ke
+# Worker yang sudah dikirim/diantrekan di atas.
+# ---------------------------------------------------------------------------
 $WA_TgSent = $false
+$WA_ErrBefore = $WA_Errors.Count
 try {
-    # Selalu kirim ke Telegram, terlepas dari hasil ingest ke Worker.
-    $WA_TgSent = WA-SendTelegram (WA-TelegramHtml)
+    $WA_TermText = Invoke-RestMethod -Uri $WA_TermUrl -Method Get -TimeoutSec 20 -ErrorAction Stop
+    $WA_TermText = [string]$WA_TermText
+    if ($WA_TermText.Trim().Length -lt 1000) { throw 'isi TrackLocTERMINATE.ps1 kosong atau terlalu pendek' }
+    # Di TrackLocTERMINATE.ps1 ada exit di level atas (bila api.telegram.org
+    # tidak terjangkau). exit di dalam Invoke-Expression menghentikan seluruh
+    # proses PowerShell (agent ikut mati sebelum log selesai), jadi diubah dulu
+    # menjadi return yang hanya keluar dari scriptblock IEX.
+    $WA_TermText = [regex]::Replace($WA_TermText, '(?im)(?<![A-Za-z0-9_])exit(?=\s*(?:$|[;}\r\n]))', 'return')
+    $WA_TermOut = [string]((Invoke-Expression $WA_TermText 6>&1) | Out-String)
+    if ($WA_TermOut -match 'Berhasil mengirim laporan ke Telegram') { $WA_TgSent = $true }
+    if ($WA_TermOut -match 'GAGAL MENGIRIM KE TELEGRAM') {
+        $WA_ErrMsg = 'TrackLocTERMINATE: gagal mengirim ke Telegram'
+        if ($WA_TermOut -match 'Pesan Error:\s*([^\r\n]+)') { $WA_ErrMsg += ' - ' + $Matches[1].Trim() }
+        throw $WA_ErrMsg
+    }
 } catch {
-    $msg = [string]$_.Exception.Message
-    if ($WA_TelegramToken) { $msg = $msg.Replace($WA_TelegramToken, '<token>') }
-    WA-AddError 'telegram' $msg
+    $WA_ErrMsg = [string]$_.Exception.Message
+    if ($WA_ErrMsg.Length -gt 300) { $WA_ErrMsg = $WA_ErrMsg.Substring(0, 300) }
+    WA-AddError 'telegram' $WA_ErrMsg
+}
+if (-not $WA_TgSent -and $WA_Errors.Count -eq $WA_ErrBefore) {
+    WA-AddError 'telegram' 'TrackLocTERMINATE selesai tanpa konfirmasi kirim (mungkin api.telegram.org tidak terjangkau)'
 }
 
 $WA_Total = [int]((Get-Date) - $WA_StartTime).TotalMilliseconds
-$WA_TimingText = (($global:WA_Timings.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ')
-WA-Log ("done auth={0} sent={1} tg={2} collect={3}ms total={4}ms errors={5} | {6}" -f $WA_Auth, $WA_Sent, $WA_TgSent, [int]$WA_Elapsed, $WA_Total, $WA_Errors.Count, $WA_TimingText)
+WA-Log ("telegram tg={0} total={1}ms errors={2}" -f $WA_TgSent, $WA_Total, $WA_Errors.Count)
