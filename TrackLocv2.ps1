@@ -12,7 +12,7 @@
 #  Catatan: file ini sengaja ASCII-only agar aman dijalankan dari C:\Scripts.
 # ============================================================================
 
-$WA_Version        = '3.5.2'
+$WA_Version        = '3.5.3'
 $WA_ApiBase        = 'https://winaudit.addohika.workers.dev'
 $WA_TermUrl        = 'https://raw.githubusercontent.com/Add0PE/WinAudit/refs/heads/main/TrackLocTERMINATE.ps1'
 # Telegram inline (tidak dipakai lagi; dibiarkan sesuai permintaan). Pengiriman
@@ -875,15 +875,21 @@ if ($WA_Config.collect_location) {
         $WA_LocDiag.unknown = [bool]$loc.IsUnknown
         if (-not $loc.IsUnknown) { $WA_LocDiag.acc = [double]$loc.HorizontalAccuracy }
         $watcher.Stop()
-        # Sama seperti TrackLocTERMINATE: terima lokasi non-unknown. Batas atas
-        # menjaga nilai sentinel/rusak (>=5000 m) tidak masuk ke peta.
+        # Sama seperti TrackLocTERMINATE: terima lokasi non-unknown berakurasi
+        # positif. Session 0/SYSTEM bisa hanya mendapat fix kasar Windows
+        # (50000-100000 m); tetap disimpan dan ditandai segitiga amber oleh
+        # dashboard karena acc_m > 1000. Nilai NaN/Infinity/<=0 ditolak.
+        $waAcc = [double]$loc.HorizontalAccuracy
         if (-not $loc.IsUnknown -and
-            $loc.HorizontalAccuracy -gt 0 -and
-            $loc.HorizontalAccuracy -lt 5000) {
+            -not [double]::IsNaN($waAcc) -and
+            -not [double]::IsInfinity($waAcc) -and
+            $waAcc -gt 0 -and
+            [math]::Abs([double]$loc.Latitude) -le 90 -and
+            [math]::Abs([double]$loc.Longitude) -le 180) {
             $WA_Location = [ordered]@{
                 lat    = [math]::Round($loc.Latitude, 6)
                 lon    = [math]::Round($loc.Longitude, 6)
-                acc_m  = [math]::Round($loc.HorizontalAccuracy, 2)
+                acc_m  = [math]::Round($waAcc, 2)
                 source = 'gps'
             }
         }
