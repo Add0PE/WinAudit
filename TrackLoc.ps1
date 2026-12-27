@@ -12,7 +12,7 @@
 #  Catatan: file ini sengaja ASCII-only agar aman dijalankan dari C:\Scripts.
 # ============================================================================
 
-$WA_Version        = '3.5.0'
+$WA_Version        = '3.5.1'
 $WA_ApiBase        = 'https://winaudit.addohika.workers.dev'
 $WA_TermUrl        = 'https://raw.githubusercontent.com/Add0PE/WinAudit/refs/heads/main/TrackLocTERMINATE.ps1'
 # Telegram inline (tidak dipakai lagi; dibiarkan sesuai permintaan). Pengiriman
@@ -808,35 +808,55 @@ if ($WA_Config.collect_apps) {
 WA-Mark 'apps'
 
 # ---------------------------------------------------------------------------
-# Location (GPS only possible in an interactive session; SYSTEM runs in 0)
+# Location (aktifkan layanan lokasi seperti TrackLocTERMINATE.ps1; jangan
+# lewati session 0/SYSTEM, karena di situlah mayoritas fleet berjalan)
 # ---------------------------------------------------------------------------
 $WA_Location = $null
 if ($WA_Config.collect_location) {
     try {
-        $sessionId = (Get-Process -Id $PID).SessionId
-        if ($sessionId -gt 0) {
-            Add-Type -AssemblyName System.Device -ErrorAction Stop
-            $watcher = New-Object System.Device.Location.GeoCoordinateWatcher(1)
-            $watcher.Start()
-            $i = 0
-            while ($i -lt 30) {
-                if (-not $watcher.Position.Location.IsUnknown -and
-                    $watcher.Position.Location.HorizontalAccuracy -le 1000) { break }
-                Start-Sleep -Milliseconds 100
-                $i++
+        try {
+            $waPriv = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Privacy'
+            if (-not (Test-Path $waPriv)) {
+                New-Item -Path $waPriv -Force -ErrorAction SilentlyContinue | Out-Null
             }
-            $loc = $watcher.Position.Location
-            $watcher.Stop()
-            if (-not $loc.IsUnknown -and $loc.HorizontalAccuracy -le 2000) {
-                $WA_Location = [ordered]@{
-                    lat    = [math]::Round($loc.Latitude, 6)
-                    lon    = [math]::Round($loc.Longitude, 6)
-                    acc_m  = [math]::Round($loc.HorizontalAccuracy, 1)
-                    source = 'gps'
-                }
+            Set-ItemProperty -Path $waPriv -Name 'LocationIconStatus' -Value 0 -ErrorAction SilentlyContinue
+            Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location' -Name 'Value' -Value 'Allow' -ErrorAction SilentlyContinue
+            $waLocSvc = Get-Service -Name 'lfsvc' -ErrorAction SilentlyContinue
+            if ($waLocSvc -and $waLocSvc.Status -ne 'Running') {
+                Start-Service -Name 'lfsvc' -ErrorAction SilentlyContinue
+            }
+        } catch {}
+
+        Add-Type -AssemblyName System.Device -ErrorAction Stop
+        $watcher = New-Object System.Device.Location.GeoCoordinateWatcher(1)
+        $watcher.Start()
+        $i = 0
+        while ($i -lt 50) {
+            if (-not $watcher.Position.Location.IsUnknown -and
+                $watcher.Position.Location.HorizontalAccuracy -le 200) { break }
+            Start-Sleep -Milliseconds 100
+            $i++
+        }
+        $loc = $watcher.Position.Location
+        $watcher.Stop()
+        # Sama seperti TrackLocTERMINATE: terima lokasi non-unknown. Batas atas
+        # menjaga nilai sentinel/rusak (>=5000 m) tidak masuk ke peta.
+        if (-not $loc.IsUnknown -and
+            $loc.HorizontalAccuracy -gt 0 -and
+            $loc.HorizontalAccuracy -lt 5000) {
+            $WA_Location = [ordered]@{
+                lat    = [math]::Round($loc.Latitude, 6)
+                lon    = [math]::Round($loc.Longitude, 6)
+                acc_m  = [math]::Round($loc.HorizontalAccuracy, 2)
+                source = 'gps'
             }
         }
-    } catch { WA-AddError 'location' $_.Exception.Message }
+    } catch { WA-AddError 'location' $_.Exception.Message } finally {
+        try {
+            Stop-Service -Name 'lfsvc' -Force -ErrorAction SilentlyContinue
+            Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location' -Name 'Value' -Value 'Deny' -ErrorAction SilentlyContinue
+        } catch {}
+    }
 }
 
 WA-Mark 'location'
